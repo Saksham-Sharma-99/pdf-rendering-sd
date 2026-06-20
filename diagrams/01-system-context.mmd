@@ -1,0 +1,29 @@
+%% 01-system-context.mmd — High-Level: System Context
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 01-system-context.mmd -o 01-system-context.png -w 1400 -H 900
+
+flowchart TB
+    classDef user fill:#e1f5ff,stroke:#0288d1,color:#01579b
+    classDef existing fill:#fff3e0,stroke:#ef6c00,color:#e65100
+    classDef new fill:#e8f5e9,stroke:#388e3c,color:#1b5e20
+    classDef ext fill:#fce4ec,stroke:#c2185b,color:#880e4f
+
+    U([SMB User<br/>browser]):::user
+    DJ{{Django Monolith<br/>existing, unchanged}}:::existing
+    PDF[**PDF Service**<br/>new microservice<br/>Node.js + Express]:::new
+    S3[(S3<br/>templates + PDFs<br/>+ lifecycle)]:::ext
+    SQS[(SQS<br/>job queue + DLQ)]:::ext
+    RD[(Redis<br/>existing cache<br/>+ new keys)]:::existing
+    PG[(PostgreSQL<br/>existing<br/>+ pdf_audit table)]:::existing
+    CW[CloudWatch<br/>logs + metrics + alarms]:::ext
+
+    U -->|HTTPS| DJ
+    U -->|HTTPS pre-signed URL<br/>Range: bytes=...| S3
+    DJ -->|HMAC-signed JSON<br/>POST /generate-*| PDF
+    PDF --> RD
+    PDF --> PG
+    PDF --> S3
+    PDF --> SQS
+    PDF -.->|metrics + logs| CW
+
+    note1>Boundary: PDF Service is the<br/>ONLY new component.]
+    note1 -.- PDF

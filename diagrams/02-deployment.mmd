@@ -1,0 +1,58 @@
+%% 02-deployment.mmd — High-Level: Deployment Topology (VPC + AZs + SGs)
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 02-deployment.mmd -o 02-deployment.png -w 1500 -H 1000
+
+flowchart TB
+    classDef public fill:#ffebee,stroke:#c62828,color:#b71c1c
+    classDef private fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20
+    classDef existing fill:#fff3e0,stroke:#ef6c00,color:#e65100
+    classDef managed fill:#e3f2fd,stroke:#1565c0,color:#0d47a1
+
+    subgraph VPC["Tranzact VPC — ap-south-1"]
+        subgraph PUB["Public subnets (2 AZs)"]
+            ALB["ALB<br/>TLS terminate<br/>pdf.internal"]:::public
+            NAT["NAT Gateway"]:::public
+        end
+
+        subgraph AZ1["Private subnet — ap-south-1a"]
+            W1["Worker 1<br/>c6i.large (RI)<br/>Express + Chromium<br/>sg-worker"]:::private
+            DJ1["Django EC2<br/>r6i.large (existing)<br/>sg-django"]:::existing
+        end
+
+        subgraph AZ2["Private subnet — ap-south-1b"]
+            W2["Worker 2<br/>c6i.large (RI)<br/>Express + Chromium<br/>sg-worker"]:::private
+        end
+    end
+
+    RDS[("RDS Postgres<br/>db.r6i.large multi-AZ<br/>existing")]:::managed
+    REDIS[("ElastiCache Redis<br/>existing")]:::managed
+    S3[("S3 bucket<br/>pdf-service-ap-south-1")]:::managed
+    SQS[("SQS<br/>pdf-jobs + pdf-jobs-dlq")]:::managed
+    SM[("Secrets Manager<br/>HMAC_SECRET, DATABASE_URL")]:::managed
+
+    INTERNET>"Internet<br/>SMB users"]:::public
+
+    INTERNET -->|HTTPS 443| ALB
+    ALB -->|HTTP 3000| W1
+    ALB -->|HTTP 3000| W2
+    DJ1 -->|HMAC-signed HTTPS| ALB
+
+    W1 -->|5432 psql| RDS
+    W2 -->|5432 psql| RDS
+    DJ1 -->|5432 psql| RDS
+
+    W1 -->|6379 redis| REDIS
+    W2 -->|6379 redis| REDIS
+    DJ1 -->|6379 redis| REDIS
+
+    W1 -->|HTTPS via VPCE| S3
+    W2 -->|HTTPS via VPCE| S3
+    DJ1 -.->|HTTPS| S3
+
+    W1 -->|HTTPS via VPCE| SQS
+    W2 -->|HTTPS via VPCE| SQS
+
+    W1 -.->|IAM role: secretsmanager:GetSecretValue| SM
+    W2 -.->|IAM role| SM
+
+    W1 -.->|egress via NAT<br/>OS package updates only| NAT
+    NAT -.-> INTERNET

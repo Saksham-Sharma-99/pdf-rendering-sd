@@ -1,0 +1,51 @@
+%% 07-er-schema.mmd — LLD: Postgres Audit Schema
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 07-er-schema.mmd -o 07-er-schema.png -w 1400 -H 900
+
+erDiagram
+    pdf_audit ||--o{ pdf_audit_archive : "rows > 90d old<br/>moved nightly"
+
+    pdf_audit {
+        bigint_64 id PK "BIGSERIAL"
+        char_64 payload_hash "sha256 hex, indexed"
+        varchar kind "sync | async"
+        varchar stage "ingest | result"
+        text s3_key "nullable, only on result"
+        char_64 pdf_hash "nullable, tamper anchor"
+        varchar status "ok | dead | error"
+        text error "nullable"
+        varchar template_version "S3 ETag"
+        varchar client_ref "nullable, indexed"
+        timestamptz created_at "DEFAULT now(), indexed"
+    }
+
+    pdf_audit_archive {
+        bigint_64 id PK
+        char_64 payload_hash "indexed"
+        varchar kind
+        varchar stage
+        text s3_key
+        char_64 pdf_hash
+        varchar status
+        text error
+        varchar template_version
+        varchar client_ref
+        timestamptz created_at "indexed"
+    }
+
+    pdf_audit_locks {
+        varchar lock_key PK "e.g. 'append-only-trigger'"
+        timestamptz acquired_at
+        varchar owner
+    }
+
+    pdf_audit }o--|| pdf_audit_locks : "TRIGGER checks<br/>append-only enforcement"
+
+    pdf_template_registry {
+        varchar name PK "e.g. 'default.html'"
+        varchar current_version "S3 ETag"
+        varchar previous_version "for rollback"
+        timestamptz updated_at
+        varchar updated_by
+    }
+
+    pdf_template_registry ||--o{ pdf_audit : "template_version FK<br/>(soft, not enforced)"

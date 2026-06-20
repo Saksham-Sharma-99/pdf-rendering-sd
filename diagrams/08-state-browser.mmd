@@ -1,0 +1,38 @@
+%% 08-state-browser.mmd — LLD: Browser Pool Lifecycle (per worker process)
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 08-state-browser.mmd -o 08-state-browser.png -w 1200 -H 900
+
+stateDiagram-v2
+    direction TB
+    [*] --> cold: process boot
+    cold --> launching: first acquire()
+    launching --> warm: Chromium ready<br/>(connected event)
+    warm --> warm: serve render<br/>(noteRender++)
+
+    warm --> recycling: renderCount >= 50<br/>OR heapUsed > 0.8 * cap
+    recycling --> launching: browser.close()<br/>+ launch new
+
+    warm --> crashed: disconnected event<br/>(Chromium died)
+    crashed --> launching: next acquire()<br/>auto-relaunch
+
+    recycling --> crashed: close() threw<br/>(process must be gone)
+    crashed --> crashed: log incident<br/>cloudwatch metric++
+
+    warm --> shutdown: SIGTERM/SIGINT
+    launching --> shutdown: SIGTERM/SIGINT
+    cold --> shutdown: SIGTERM/SIGINT
+    shutdown --> [*]: browser.close()<br/>+ process exit
+
+    note right of warm
+      Key invariant:
+      AT MOST 1 Chromium per Node process.
+      Multi-Chromium pools add memory
+      pressure without throughput gain
+      (CPU is the bottleneck).
+    end note
+
+    note right of recycling
+      Trigger conditions:
+      - renderCount >= config.render.recycleAfter (50)
+      - heapUsed > config.render.heapGuardFraction * heapLimit
+      - Chromium disconnected event
+    end note

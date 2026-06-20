@@ -1,0 +1,72 @@
+%% 03-seq-single-request.mmd — Data Flow: Single Request (cache hit + miss paths)
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 03-seq-single-request.mmd -o 03-seq-single-request.png -w 1400 -H 1800
+
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant D as Django
+    participant A as ALB
+    participant P as PDF Service
+    participant H as HMAC + Sanitize
+    participant R as Redis
+    participant SQ as SQS
+    participant W as Worker (same process)
+    participant B as Chromium
+    participant S as S3
+    participant PG as Postgres
+
+    U->>D: Click "Download Invoice"
+    D->>D: Build payload + HMAC-sign(raw_body)
+
+    rect rgb(232, 245, 233)
+    Note over U,S: CACHE HIT PATH (p99 < 2s)
+    D->>A: POST /generate-sync (signed)
+    A->>P: Forward
+    P->>H: verify HMAC, sanitize body
+    H-->>P: cleaned payload
+    P->>P: hash = sha256(payload)
+    P->>R: GET pdf:{hash}
+    R-->>P: s3-key (HIT)
+    P->>S: presign GET url (24h TTL)
+    S-->>P: signed url
+    P-->>A: 200 {source:"cache", url}
+    A-->>D: 200
+    D-->>U: 302 → S3 url
+    U->>S: GET pdf (Range: bytes=0-...)
+    S-->>U: 206 Partial Content (resumable)
+    end
+
+    rect rgb(255, 243, 224)
+    Note over U,PG: CACHE MISS PATH (async fallback)
+    D->>A: POST /generate-sync (signed)
+    A->>P: Forward
+    P->>H: verify + sanitize
+    P->>R: GET pdf:{hash}
+    R-->>P: nil (MISS)
+    P->>SQ: SendMessage({jobId, payload})
+    P->>PG: INSERT audit (ingest)
+    P-->>A: 202 {jobId, poll:"/jobs/{id}"}
+    A-->>D: 202
+    D-->>U: Show spinner "Preparing..."
+
+    SQ-->>W: Receive msg
+    W->>B: acquire page
+    W->>B: setContent(template)
+    loop Batch 50 rows
+        W->>B: page.evaluate(appendRows, batch)
+    end
+    W->>B: page.pdf()
+    B-->>W: PDF Buffer
+    W->>W: hash = sha256(pdf)
+    W->>S: PUT pdf + Metadata{x-pdf-sha256:hash}
+    W->>R: SET pdf:{payloadHash}=s3Key TTL 24h
+    W->>PG: INSERT audit (result)
+    W->>SQ: DeleteMessage
+
+    loop Poll every 2-3s
+        U->>D: "Ready?"
+        D->>P: GET /jobs/{id}
+        P-->>D: {status:"done", url}
+        D-->>U: Auto-download
+    end
+    end

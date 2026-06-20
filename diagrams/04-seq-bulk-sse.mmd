@@ -1,0 +1,55 @@
+%% 04-seq-bulk-sse.mmd — Data Flow: Bulk Generation with SSE Progress
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 04-seq-bulk-sse.mmd -o 04-seq-bulk-sse.png -w 1400 -H 1600
+
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant D as Django
+    participant P as PDF Service (API)
+    participant SQ as SQS
+    participant SSE as SSE Registry
+    participant W as Worker pool<br/>(N parallel)
+    participant R as Redis
+    participant S as S3
+
+    U->>D: Select 100 invoices<br/>"Download All"
+    D->>P: POST /generate-bulk<br/>{docs:[100 payloads]}
+    P->>P: Hash each doc,<br/>dedupe vs cache
+    P->>R: MGET pdf:{h1}, pdf:{h2}, ...
+    R-->>P: 30 hits, 70 misses
+
+    P->>SQ: SendMessageBatch (70 jobs)
+    P->>R: SET progress:{batchId} = {done:30, total:100, failed:0}
+    P-->>D: 202 {batchId, jobs:[...], initial:{done:30}}
+    D-->>U: "Bulk started,<br/>30 cached, 70 rendering"
+
+    U->>P: GET /jobs/{batchId}/events
+    Note right of P: SSE stream opened<br/>text/event-stream<br/>(or ?poll=1 fallback)
+    P->>SSE: register(batchId, res)
+    SSE-->>U: :connected
+
+    par Parallel workers drain queue
+        SQ-->>W: Receive 6 msgs
+        W->>W: Render 6 PDFs concurrently
+        W->>S: Upload each PDF + hash
+        W->>R: SET pdf:{h}=key (cache populate)
+        W->>R: HINCRBY progress:{batchId} done 6
+        W-->>SSE: broadcast progress
+        SSE-->>U: event:progress<br/>data:{done:36,total:100}
+    and
+        SQ-->>W: Receive 6 more
+        W->>W: Render
+        W->>S: Upload
+        W->>R: HINCRBY done 6
+        W-->>SSE: broadcast
+    end
+
+    Note over W: 1 doc fails 3x → DLQ<br/>SSE broadcasts failure
+
+    W->>S: Upload batch.zip<br/>(69 PDFs + _failures.tsv)
+    W->>R: SET bulks:{batchId} = s3Key
+    W-->>SSE: broadcast {stage:"complete",<br/>url:presigned(zip)}
+    SSE-->>U: event:complete<br/>data:{url:"...", failed:1}
+
+    U->>S: GET bulks/.../batch.zip<br/>(Range: bytes=0-...<br/>resumable on reconnect)
+    S-->>U: 206 Partial

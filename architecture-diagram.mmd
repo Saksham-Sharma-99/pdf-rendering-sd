@@ -1,0 +1,90 @@
+%% PDF Generation Microservice — Architecture Diagram
+%% Render to PNG:  npx -p @mermaid-js/mermaid-cli mmdc -i architecture-diagram.mmd -o architecture-diagram.png -w 1600 -H 1200
+%% Or paste into:  https://mermaid.live
+
+flowchart TB
+    classDef user fill:#e1f5ff,stroke:#0288d1,color:#01579b
+    classDef django fill:#fff3e0,stroke:#ef6c00,color:#e65100
+    classDef pdfsvc fill:#e8f5e9,stroke:#388e3c,color:#1b5e20
+    classDef worker fill:#f3e5f5,stroke:#7b1fa2,color:#4a148c
+    classDef storage fill:#fce4ec,stroke:#c2185b,color:#880e4f
+    classDef queue fill:#fff8e1,stroke:#f9a825,color:#f57f17
+    classDef infra fill:#eceff1,stroke:#455a64,color:#263238
+
+    %% === Actors ===
+    User([SMB User<br/>browser]):::user
+
+    %% === Existing Django monolith ===
+    subgraph DJANGO["Existing Django Monolith (unchanged)"]
+        DjangoAPI[Django REST API<br/>r6i.large EC2]:::django
+        DjangoDB[(PostgreSQL<br/>RDS db.r6i.large)]:::django
+        DjangoRedis[(Redis<br/>cache)]:::django
+        DjangoAPI --- DjangoDB
+        DjangoAPI --- DjangoRedis
+    end
+
+    %% === PDF Service control plane ===
+    subgraph PDFCTRL["PDF Service — API / Control Plane (ALB)"]
+        PDFAPI[Express API<br/>/generate-sync<br/>/generate-bulk<br/>/jobs/:id<br/>/jobs/:id/events SSE]:::pdfsvc
+        HMAC[HMAC verify<br/>middleware]:::pdfsvc
+        Sanitize[HTML-strip<br/>sanitize middleware]:::pdfsvc
+        PDFAPI --> HMAC
+        HMAC --> Sanitize
+    end
+
+    %% === Queue ===
+    SQS[(AWS SQS<br/>Standard + DLQ)]:::queue
+    Sanitize -->|enqueue on cache miss| SQS
+
+    %% === Workers (the actual renderers) ===
+    subgraph ASG["EC2 Auto Scaling Group — c6i.large, 1-yr RI<br/>min 2, max 6, target-tracking on SQS depth"]
+        W1[Worker 1<br/>warm Chromium]:::worker
+        W2[Worker 2<br/>warm Chromium]:::worker
+        Wn[Worker N...<br/>warm Chromium]:::worker
+    end
+    SQS -->|poll| W1
+    SQS -->|poll| W2
+    SQS -->|poll| Wn
+
+    %% === Storage & infra ===
+    S3Out[(S3 Output Bucket<br/>lifecycle:<br/>Std 7d → IA 90d → Glacier 7y)]:::storage
+    S3Tpl[(S3 Templates<br/>HTML + assets)]:::storage
+    AuditDB[(Postgres<br/>audit_log table<br/>append-only)]:::infra
+
+    W1 -->|upload PDF + hash| S3Out
+    W2 -->|upload PDF + hash| S3Out
+    Wn -->|upload PDF + hash| S3Out
+
+    W1 -->|fetch template| S3Tpl
+    W2 -->|fetch template| S3Tpl
+    Wn -->|fetch template| S3Tpl
+
+    W1 -->|append ingress + result| AuditDB
+    W2 -->|append ingress + result| AuditDB
+    Wn -->|append ingress + result| AuditDB
+
+    W1 -.->|cache lookup / write| DjangoRedis
+    W2 -.->|cache lookup / write| DjangoRedis
+    Wn -.->|cache lookup / write| DjangoRedis
+
+    %% === Customer flows ===
+    User -->|1. click Download| DjangoAPI
+    DjangoAPI -->|2. sign + POST payload<br/>HMAC| PDFAPI
+    PDFAPI -->|3a. cache HIT: pre-signed S3 URL| DjangoAPI
+    DjangoAPI -->|3b. cache MISS: 202 + job_id| User
+    User <-.->|4. SSE progress<br/>or polling fallback| PDFAPI
+
+    User ===>|5. download via pre-signed URL<br/>HTTP Range = resumable| S3Out
+
+    %% === Progress updates ===
+    W1 -.->|write progress JSON| DjangoRedis
+    W2 -.->|write progress JSON| DjangoRedis
+    Wn -.->|write progress JSON| DjangoRedis
+    PDFAPI -.->|read progress| DjangoRedis
+
+    %% === Autoscaling signal ===
+    SQS -.->|CloudWatch metric<br/>ApproxNumberOfMessagesVisible| ASG
+
+    %% === Styling ===
+    classDef subbox fill:#fafafa,stroke:#9e9e9e
+    class DJANGO,PDFCTRL,ASG subbox

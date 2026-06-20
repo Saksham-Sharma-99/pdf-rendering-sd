@@ -1,0 +1,34 @@
+%% 06-state-job.mmd — LLD: Job Lifecycle State Machine
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 06-state-job.mmd -o 06-state-job.png -w 1200 -H 900
+
+stateDiagram-v2
+    direction LR
+    [*] --> queued: POST /generate-*<br/>OR enqueue()
+    queued --> processing: worker receives<br/>(SQS Receive)
+
+    processing --> done: render+upload+audit OK
+    processing --> retrying: render/IO failed<br/>attempt < 3
+
+    retrying --> processing: SQS redelivers<br/>(after visibility timeout)
+
+    processing --> dead: attempt = 3 fails
+    retrying --> dead: attempt = 3 fails
+
+    dead --> investigating: operator pulls from DLQ
+    investigating --> queued: manual retry (fix applied)
+    investigating --> [*]: archived as permanent failure
+
+    done --> [*]: retention expires
+
+    note right of queued
+      Status visible via
+      GET /jobs/:id
+      SSE broadcasts
+      state transitions
+    end note
+
+    note right of dead
+      SQS redrive policy:
+      maxReceiveCount=3
+      → pdf-jobs-dlq
+    end note

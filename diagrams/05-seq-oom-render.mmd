@@ -1,0 +1,60 @@
+%% 05-seq-oom-render.mmd — LLD: OOM-safe Large Document Render (the hard algorithm)
+%% Render:  npx -p @mermaid-js/mermaid-cli mmdc -i 05-seq-oom-render.mmd -o 05-seq-oom-render.png -w 1400 -H 1800
+
+sequenceDiagram
+    autonumber
+    participant C as Consumer
+    participant BM as Browser Manager
+    participant B as Chromium
+    participant S3T as S3 Templates
+    participant S3O as S3 Output
+    participant PG as Postgres
+
+    Note over C: msg = {payload: 500+ line items}
+
+    C->>BM: acquire()
+    BM->>BM: check heapUsed > 0.8 * 1536MB?
+    alt heap pressure
+        BM->>B: close()
+        BM->>B: launch() with chrome flags
+        Note right of BM: --no-sandbox --single-process<br/>--js-flags=--max-old-space-size=1536
+        BM->>BM: reset renderCount=0
+    end
+    BM-->>C: browser (warm)
+
+    C->>B: newPage()
+    C->>S3T: GET templates/default.html
+    S3T-->>C: html
+    C->>B: setContent(html, waitUntil:'domcontentloaded')
+    Note right of B: Empty <tbody id="line-items"><br/>Empty header divs
+
+    C->>B: page.evaluate(fillHeader, payload.header)
+    Note right of B: Single small eval<br/>Header fields populated
+
+    loop Batch of 50 rows (e.g. 500 rows = 10 batches)
+        C->>C: batch = lineItems.slice(i, i+50)
+        C->>B: page.evaluate((b) => appendRows(b), batch)
+        Note right of B: Build DocumentFragment<br/>(one reflow per batch)
+        B->>B: tbody.appendChild(fragment)
+        C->>C: await setImmediate()
+        Note right of C: Yield to event loop<br/>V8 GC reclaims batch string<br/>Chromium releases temp handles
+    end
+
+    C->>B: page.evaluate(() => document.fonts.ready)
+    Note right of B: Layout settles,<br/>web fonts loaded
+
+    C->>B: page.pdf({format:A4,<br/>displayHeaderFooter:true,<br/>footerTemplate:"Page X of Y"})
+    B-->>C: Uint8Array (PDF bytes)
+
+    C->>C: hash = sha256(pdfBytes)
+    C->>C: key = renders/{date}/{payloadHash}.pdf
+    C->>S3O: PUT key<br/>Metadata:{x-pdf-sha256: hash}
+    C->>PG: INSERT pdf_audit<br/>(payload_hash, pdf_hash, s3_key,<br/>status:'ok', template_version)
+
+    C->>BM: noteRender()
+    BM->>BM: renderCount++<br/>if (renderCount >= 50) recycle()
+
+    C->>B: page.close() (in finally block)
+    Note over C: NEVER leak a page —<br/>each is a Chromium target with fd/handles
+
+    Note over C,S3O: ✅ Bounded heap: ~700 MB peak for 5000 rows<br/>vs unbounded OOM without batching
